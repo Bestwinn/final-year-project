@@ -1,0 +1,194 @@
+//+	+
+//| Wick Retrace EMA50 - Long & Short EA (Simple Session Version)	|
+//+	+
+#property strict
+
+#include <Trade/Trade.mqh> CTrade trade;
+
+// ================= INPUTS =================
+input double RiskUSD		= 100.0; input int	EMA_Period	= 50; input double WickTolerancePct = 0.0;
+input int	StopLossPips	= 750; // Used for sizing even if SL disabled input int	TakeProfitPips = 1500;
+input int	MaxOpenTrades	= 3;
+// ---- PRICE SL CONTROL ----
+input bool EnablePriceStopLoss = true;
+// ---- TIME STOP ----
+input int TimeStopHours = 8;  // 0 = disabled
+// ---- TRADE DIRECTION ----
+input bool AllowLongTrades = true; input bool AllowShortTrades = true;
+
+// ---- TRADING SESSION (UTC) ----
+input int TradeStartHour = 9; input int TradeStartMinute = 30; input int TradeEndHour	= 16; input int TradeEndMinute = 0;
+
+// ---- LOSS CONTROL ----
+input int MaxLossesBeforeBreak = 2; input int CooldownHours	= 6;
+
+// ---- DEBUG ----
+input bool DebugMode = true;
+
+// ================= GLOBALS =================
+int	emaHandle = INVALID_HANDLE; int	LossCount = 0;
+datetime CooldownUntil = 0;
+
+//+	+
+int OnInit()
+{
+emaHandle = iMA(_Symbol, _Period, EMA_Period, 0, MODE_EMA, PRICE_CLOSE); return emaHandle == INVALID_HANDLE ? INIT_FAILED : INIT_SUCCEEDED;
+}
+
+//+	+
+void OnDeinit(const int reason)
+{
+if(emaHandle != INVALID_HANDLE) IndicatorRelease(emaHandle);
+}
+
+//+	+
+void OnTick()
+{
+// ===== ONE BAR EXECUTION =====
+static datetime lastBar = 0;
+datetime barTime = iTime(_Symbol, _Period, 0); if(barTime == lastBar)
+return;
+lastBar = barTime;
+// ===== TIME STOP =====
+CheckTimeStop();
+// ===== COOLDOWN =====
+if(TimeGMT() < CooldownUntil) return;
+// ===== LOSS CHECK =====
+CheckLosses();
+if(TimeGMT() < CooldownUntil) return;
+
+// ===== SESSION FILTER =====
+if(!IsWithinTradingSessionUTC()) return;
+
+// ===== MAX OPEN TRADES =====
+if(PositionsTotalBySymbol() >= MaxOpenTrades) return;
+
+// ===== EMA =====
+double emaBuf[];
+if(CopyBuffer(emaHandle, 0, 1, 1, emaBuf) <= 0) return;
+double ema = emaBuf[0];
+
+// ===== PREVIOUS CANDLE =====
+double open = iOpen(_Symbol, _Period, 1);
+
+double close = iClose(_Symbol, _Period, 1); double high = iHigh(_Symbol, _Period, 1); double low = iLow(_Symbol, _Period, 1);
+// ================= LONG =================
+if(AllowLongTrades && close > ema && close > open)
+{
+double body = close - open; double bottomWick = open - low;
+
+if(bottomWick >= 0 &&
+bottomWick <= body * (WickTolerancePct / 100.0)) ExecuteTrade(true);
+}
+
+// ================= SHORT =================
+if(AllowShortTrades && close < ema && close < open)
+{
+double body = open - close; double topWick = high - open;
+
+if(topWick >= 0 &&
+topWick <= body * (WickTolerancePct / 100.0)) ExecuteTrade(false);
+}
+}
+
+//+	+
+//| TRADING SESSION CHECK (UTC, MINUTES SUPPORTED)	|
+//+	+
+bool IsWithinTradingSessionUTC()
+{
+MqlDateTime t; TimeToStruct(TimeGMT(), t);
+
+int nowMin  = t.hour * 60 + t.min;
+int startMin = TradeStartHour * 60 + TradeStartMinute; int endMin = TradeEndHour * 60 + TradeEndMinute;
+
+// Normal session if(startMin < endMin)
+return (nowMin >= startMin && nowMin <= endMin);
+// Overnight session (crosses midnight)
+return (nowMin >= startMin || nowMin <= endMin);
+}
+//+	+
+//| TIME-BASED STOP LOSS	|
+//+	+
+void CheckTimeStop()
+{
+
+if(TimeStopHours <= 0) return;
+
+datetime now = TimeGMT();
+
+for(int i = PositionsTotal() - 1; i >= 0; i--)
+{
+ulong ticket = PositionGetTicket(i);
+if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
+
+if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+datetime openTime = (datetime)PositionGetInteger(POSITION_TIME); if((now - openTime) >= TimeStopHours * 3600)
+{
+trade.PositionClose(ticket); if(DebugMode)
+PrintFormat("TIME STOP CLOSED | Ticket=%I64u", ticket);
+}
+}
+}
+//+	+
+void CheckLosses()
+{
+HistorySelect(0, TimeCurrent()); int deals = HistoryDealsTotal(); if(deals == 0)
+return;
+
+static ulong lastDeal = 0;
+ulong deal = HistoryDealGetTicket(deals - 1); if(deal == lastDeal)
+return; lastDeal = deal;
+if(HistoryDealGetString(deal, DEAL_SYMBOL) != _Symbol) return;
+
+if(HistoryDealGetDouble(deal, DEAL_PROFIT) < 0)
+{
+LossCount++;
+if(LossCount >= MaxLossesBeforeBreak)
+{
+CooldownUntil = TimeGMT() + CooldownHours * 3600; LossCount = 0;
+if(DebugMode)
+Print("COOLDOWN TRIGGERED");
+
+}
+}
+}
+
+//+	+
+void ExecuteTrade(bool isBuy)
+{
+double price = isBuy ? SymbolInfoDouble(_Symbol, SYMBOL_ASK)
+: SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT); int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+
+double sl = 0.0;
+if(EnablePriceStopLoss && StopLossPips > 0)
+{
+sl = isBuy ? price - StopLossPips * point
+: price + StopLossPips * point;
+}
+
+double tp = isBuy ? price + TakeProfitPips * point
+: price - TakeProfitPips * point;
+double tickVal = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE); double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+double riskPerLot = StopLossPips * (tickVal / tickSize); if(riskPerLot <= 0)
+return;
+double lot = RiskUSD / riskPerLot;
+double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN); double stepLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP); lot = MathMax(minLot, MathFloor(lot / stepLot) * stepLot);
+
+if(isBuy)
+trade.Buy(lot, _Symbol, price,
+sl > 0 ? NormalizeDouble(sl, digits) : 0, NormalizeDouble(tp, digits));
+else
+trade.Sell(lot, _Symbol, price,
+sl > 0 ? NormalizeDouble(sl, digits) : 0, NormalizeDouble(tp, digits));
+}
+
+//+	+
+int PositionsTotalBySymbol()
+{
+int count = 0;
+for(int i = 0; i < PositionsTotal(); i++) if(PositionGetSymbol(i) == _Symbol)
+
+count++; return count;
+}
